@@ -142,8 +142,36 @@ def fetch(name, dest):
         print("Pack ready:", name, commit, flush=True)
 
 def curl(url, dest):
-    run("curl", "-fL", "--retry", "3", "--connect-timeout", "30",
+    run("curl", "-fL", "--http1.1", "--retry", "3", "--connect-timeout", "30",
         "--speed-limit", "1024", "--speed-time", "120", "-o", dest, url)
+
+def download_part(url, dest, item):
+    # Keep partial downloads across attempts and script invocations.
+    size = item["size"]
+    for attempt in range(8):
+        if dest.exists():
+            if dest.stat().st_size == size:
+                if sha(dest) == item["sha256"]:
+                    print("Verified cached part:", dest.name, flush=True)
+                    return
+                dest.unlink()
+            elif dest.stat().st_size > size:
+                dest.unlink()
+        args = ["curl", "-fL", "--http1.1", "--connect-timeout", "30",
+                "--speed-limit", "1024", "--speed-time", "120"]
+        if dest.exists() and dest.stat().st_size:
+            args += ["-C", "-"]
+        result = sp.run([*args, "-o", str(dest), url])
+        if dest.exists() and dest.stat().st_size == size:
+            if sha(dest) == item["sha256"]:
+                return
+            dest.unlink()
+        # curl 33: server does not honor range requests; retry from zero.
+        if result.returncode == 33:
+            dest.unlink(missing_ok=True)
+        if attempt < 7:
+            time.sleep(min(2 ** attempt, 30))
+    raise ValueError("Incomplete or corrupt download (cached for resume): " + dest.name)
 
 def restore(tag):
     if not re.fullmatch(r"oreo-r52-[0-9]+", tag):
@@ -158,6 +186,7 @@ def restore(tag):
             failures.append(name)
             continue
         stem = key(name)
+        cache = ROOT / ".repo" / "oreo-download-cache" / tag / stem
         try:
             with tempfile.TemporaryDirectory(prefix="oreo-restore-", dir=ROOT / ".repo") as td:
                 work = Path(td)
@@ -173,10 +202,9 @@ def restore(tag):
                     expected = f"{stem}.tar.part-{i:03d}"
                     if item["name"] != expected:
                         raise ValueError("Unexpected archive part")
-                    part = work / expected
-                    curl(base + expected, part)
-                    if part.stat().st_size != item["size"] or sha(part) != item["sha256"]:
-                        raise ValueError("Checksum mismatch: " + expected)
+                    cache.mkdir(parents=True, exist_ok=True)
+                    part = cache / expected
+                    download_part(base + expected, part, item)
                     parts.append(part)
                 if not parts:
                     raise ValueError("Empty archive")
@@ -196,6 +224,7 @@ def restore(tag):
                 if out("git", "--git-dir", gitdir(path), "rev-parse", REF + "^{commit}") != actual:
                     raise ValueError("Imported ref mismatch")
                 restored.append(path)
+                shutil.rmtree(cache, ignore_errors=True)
                 print("Restored:", path, flush=True)
         except (OSError, ValueError, KeyError, sp.CalledProcessError, tarfile.TarError) as exc:
             print("Not restored:", name, exc, file=sys.stderr)
