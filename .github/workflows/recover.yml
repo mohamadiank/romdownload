@@ -1,0 +1,74 @@
+name: Recover Oreo source dependencies
+
+on:
+  workflow_dispatch:
+    inputs:
+      projects:
+        description: JSON array from recover.py plan (AOSP project names)
+        required: true
+        type: string
+        default: '["platform/prebuilts/clang/host/linux-x86","platform/prebuilts/clang/host/darwin-x86","platform/prebuilts/gradle-plugin","platform/prebuilts/maven_repo/android","platform/prebuilts/sdk","platform/prebuilts/tools","platform/system/hardware/interfaces","platform/system/keymaster","platform/system/libufdt","platform/system/libvintf","platform/system/nvram","platform/system/tpm","platform/test/sts","platform/test/framework"]'
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      projects: ${{ steps.plan.outputs.projects }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate requested dependencies
+        id: plan
+        env:
+          REQUESTED: ${{ inputs.projects }}
+        run: python3 scripts/recover.py validate
+      - name: Create recovery release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --target "$GITHUB_SHA" --prerelease \
+              --title "S6000 Oreo dependency recovery $GITHUB_RUN_ID" \
+              --notes "Temporary source dependency packs for the LineageOS 15.1 S6000 port. AOSP tag android-8.1.0_r52. Each project has a JSON index with checksums. No proprietary device dumps. See README for restore."
+          fi
+
+  recover:
+    needs: prepare
+    name: Recover ${{ matrix.project }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        project: ${{ fromJSON(needs.prepare.outputs.projects) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch and package exact AOSP tag
+        env:
+          PROJECT: ${{ matrix.project }}
+        run: |
+          set -euo pipefail
+          df -h .
+          python3 scripts/recover.py fetch "$PROJECT" "$RUNNER_TEMP/oreo-packs"
+      - name: Upload verified dependency pack
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" "$RUNNER_TEMP/oreo-packs/"*.part-* --clobber
+          gh release upload "$TAG" "$RUNNER_TEMP/oreo-packs/"*.json --clobber
